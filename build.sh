@@ -1,0 +1,9 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")"
+app="build/MeetingTimer.app"
+mkdir -p "$app/Contents/MacOS"
+cp Info.plist "$app/Contents/"
+swiftc -module-cache-path "${SWIFT_MODULE_CACHE:-build/cache}" -target "$(uname -m)-apple-macos14.0" Sources/main.swift -o "$app/Contents/MacOS/MeetingTimer"
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"
