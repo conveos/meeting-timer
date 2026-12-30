@@ -12,3 +12,29 @@ With Apple's Xcode Command Line Tools installed, run these commands from this fo
     open build/MeetingTimer.app
 
 The script builds for your Mac’s architecture and signs the app locally. Quit any running copy before opening a rebuild. For regular use, copy the app to Applications and enable Launch at Login in its menu. Allow calendar access when prompted.
+## Debug
+To debug it, place the following definition in the `launch.json` file in the .vscode directory:
+```
+{
+    "name": "Debug Meeting Timer",
+    "type": "swift",
+    "request": "launch",
+    "stopOnEntry": false,
+    "program": "${workspaceFolder}/build/MeetingTimer.app/Contents/MacOS/MeetingTimer",
+    "cwd": "${workspaceFolder}",
+    "preLaunchTask": "Build Meeting Timer"
+}
+```
+You also need a file `tasks.json` in the .vscode directory, to build the app before debugging it, with the following content:
+```
+{
+  "version": "2.0.0",
+  "tasks": [{
+    "label": "Build Meeting Timer",
+    "type": "process",
+    "command": "/bin/bash",
+    "args": ["${workspaceFolder}/build.sh"],
+    "problemMatcher": []
+  }]
+}
+```
