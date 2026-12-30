@@ -6,64 +6,104 @@ final class TimerApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let store = EKEventStore()
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let menu = NSMenu()
-    var upcoming: [EKEvent] = []
+    var upcoming: ArraySlice<EKEvent> = []
     var next: EKEvent? { upcoming.first }
     var refreshAfter = Date.distantPast
-    var clock: Timer?
+    var alarmDates: ArraySlice<Date> = []
+    var lastAlarmCheck = Date()
+    let knock = Bundle.main.url(forResource: "Knock", withExtension: "wav")
+        .flatMap { NSSound(contentsOf: $0, byReference: false) }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         menu.delegate = self
         item.menu = menu
         item.button?.image = NSImage(systemSymbolName: "calendar", accessibilityDescription: "Next meeting")
         item.button?.imagePosition = .imageLeading
-        NotificationCenter.default.addObserver(self, selector: #selector(refresh), name: .EKEventStoreChanged, object: store)
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(refresh), name: NSWorkspace.didWakeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(calendarDidChange), name: .EKEventStoreChanged, object: store)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(calendarDidChange), name: NSWorkspace.didWakeNotification, object: nil)
         refresh()
         if EKEventStore.authorizationStatus(for: .event) == .notDetermined { requestAccess() }
-        clock = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+        let clock = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+        RunLoop.main.add(clock, forMode: .common)
     }
 
     @objc func requestAccess() {
         store.requestFullAccessToEvents { _, _ in DispatchQueue.main.async { self.refresh() } }
     }
 
-    @objc func refresh() {
+    @objc func calendarDidChange() {
+        DispatchQueue.main.async { self.refresh() }
+    }
+
+    func refresh() {
         let now = Date()
         upcoming = []
+        alarmDates = []
         if EKEventStore.authorizationStatus(for: .event) == .fullAccess {
-            var start = now
-            for days in [1, 7, 31, 327] {
-                let end = Calendar.current.date(byAdding: .day, value: days, to: start)!
-                let query = store.predicateForEvents(withStart: start, end: end, calendars: nil)
-                let matches = store.events(matching: query).filter { event in
-                    event.startDate > now && event.startDate >= start && event.startDate < end && !event.isAllDay && event.status != .canceled &&
-                    !(event.attendees ?? []).contains { $0.isCurrentUser && $0.participantStatus == .declined }
-                }.sorted {
-                    if $0.startDate != $1.startDate { return $0.startDate < $1.startDate }
-                    return ($0.calendar.calendarIdentifier, $0.calendarItemIdentifier) <
-                           ($1.calendar.calendarIdentifier, $1.calendarItemIdentifier)
-                }
-                upcoming.append(contentsOf: matches.prefix(3 - upcoming.count))
-                if upcoming.count == 3 { break }
-                start = end
+            // Include recently started events so alerts at the start survive a refresh.
+            let start = now.addingTimeInterval(-60)
+            let end = Calendar.current.date(byAdding: .day, value: 366, to: now)!
+            let query = store.predicateForEvents(withStart: start, end: end, calendars: nil)
+            let events = store.events(matching: query).filter { event in
+                !event.isAllDay && event.status != .canceled &&
+                !(event.attendees ?? []).contains { $0.isCurrentUser && $0.participantStatus == .declined }
             }
+            upcoming = events.filter { $0.startDate > now && $0.startDate < end }.sorted {
+                if $0.startDate != $1.startDate { return $0.startDate < $1.startDate }
+                return ($0.calendar.calendarIdentifier, $0.calendarItemIdentifier) <
+                       ($1.calendar.calendarIdentifier, $1.calendarItemIdentifier)
+            }[...]
+            alarmDates = events.flatMap { event in
+                (event.alarms ?? []).compactMap { alarm in
+                    Self.triggerDate(for: alarm, eventStart: event.startDate)
+                }
+            }.filter { $0 > lastAlarmCheck }.sorted()[...]
         }
-        refreshAfter = now.addingTimeInterval(next == nil ? 300 : 60)
-        draw()
+        refreshAfter = now.addingTimeInterval(300)
+        update(at: Date())
     }
 
     func tick() {
-        if Date() >= refreshAfter || next.map({ $0.startDate <= Date() }) == true { refresh() }
-        else { draw() }
+        let now = Date()
+        if now >= refreshAfter { refresh() }
+        else { update(at: now) }
     }
 
-    func draw() {
+    static func triggerDate(for alarm: EKAlarm, eventStart: Date) -> Date? {
+        guard alarm.proximity == .none, alarm.structuredLocation == nil else { return nil }
+        return alarm.absoluteDate ?? eventStart.addingTimeInterval(alarm.relativeOffset)
+    }
+
+    func update(at now: Date) {
+        let due = alarmDates.prefix { $0 <= now }
+        if let latest = due.last, now.timeIntervalSince(latest) <= 60 {
+            if knock?.play() != true && knock?.isPlaying != true { NSSound.beep() }
+        }
+        alarmDates = alarmDates.dropFirst(due.count)
+        lastAlarmCheck = now
+        upcoming = upcoming.drop(while: { $0.startDate <= now })
+        draw(at: now)
+    }
+
+    static func countdown(_ interval: TimeInterval) -> String {
+        let totalMinutes = max(1, Int(ceil(interval / 60)))
+        let days = totalMinutes / 1440
+        let hours = (totalMinutes / 60) % 24
+        let minutes = totalMinutes % 60
+        var units: [String] = []
+        if days > 0 { units.append("\(days)d") }
+        if hours > 0 { units.append("\(hours)h") }
+        units.append("\(minutes)m")
+        return units.joined(separator: " ")
+    }
+
+    func draw(at now: Date) {
         let allowed = EKEventStore.authorizationStatus(for: .event) == .fullAccess
         let label = next.map { event in
-            let minutes = max(1, Int(ceil(event.startDate.timeIntervalSinceNow / 60)))
+            let remaining = Self.countdown(event.startDate.timeIntervalSince(now))
             let title = eventTitle(event)
             let compact = title.count > 32 ? String(title.prefix(31)) + "…" : title
-            return " \(minutes)m · \(compact)"
+            return " \(remaining) · \(compact)"
         } ?? (allowed ? " —" : " !")
         if item.button?.title != label { item.button?.title = label }
         item.button?.toolTip = next?.title ?? (allowed ? "No upcoming event in the next year" : "Calendar access needed")
@@ -88,9 +128,11 @@ final class TimerApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 _ = add("Allow Calendar Access…", #selector(requestAccess))
             } else { _ = add("Open Calendar Privacy Settings…", #selector(privacy)) }
         } else if !upcoming.isEmpty {
-            for event in upcoming {
+            for event in upcoming.prefix(3) {
                 if event !== upcoming.first { menu.addItem(.separator()) }
-                _ = add(eventTitle(event))
+                let row = add(eventTitle(event), #selector(openEvent(_:)))
+                row.representedObject = event
+                row.toolTip = "Open in Apple Calendar"
                 let when = event.startDate.formatted(date: .abbreviated, time: .shortened)
                 let details = [when, event.calendar.title, event.calendar.source.title]
                 _ = add(details.joined(separator: " · "))
@@ -100,6 +142,30 @@ final class TimerApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let login = add("Launch at Login", #selector(toggleLogin))
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         _ = add("Quit Meeting Timer", #selector(quit))
+    }
+
+    static func calendarURL(itemIdentifier: String, occurrence: Date?) -> URL? {
+        var path = "/"
+        if let occurrence {
+            let date = occurrence.formatted(.iso8601
+                .year().month().day().time(includingFractionalSeconds: false)
+                .dateSeparator(.omitted).dateTimeSeparator(.standard).timeSeparator(.omitted)
+                .timeZone(separator: .omitted))
+            path += date + "/"
+        }
+        let identifierCharacters = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+        guard let identifier = itemIdentifier.addingPercentEncoding(withAllowedCharacters: identifierCharacters) else { return nil }
+        return URL(string: "ical://ekevent\(path)\(identifier)?method=show&options=more")
+    }
+
+    @objc func openEvent(_ sender: NSMenuItem) {
+        guard let event = sender.representedObject as? EKEvent,
+              let url = Self.calendarURL(itemIdentifier: event.calendarItemIdentifier,
+                                         occurrence: event.hasRecurrenceRules ? event.startDate : nil),
+              NSWorkspace.shared.open(url) else {
+            NSSound.beep()
+            return
+        }
     }
 
     @objc func toggleLogin() {
